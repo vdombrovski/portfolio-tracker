@@ -11,6 +11,11 @@ async function seed() {
 
   const ibkrBroker = await db.insert(brokers).values({ name: "IBKR" }).returning();
 
+  const trBroker = await db
+    .insert(brokers)
+    .values({ name: "Trade Republic" })
+    .returning();
+
   await db.insert(accounts).values([
     {
       brokerId: boursobankBroker[0].id,
@@ -29,6 +34,18 @@ async function seed() {
       name: "CTO",
       type: "CTO",
       currency: "USD",
+    },
+    {
+      brokerId: trBroker[0].id,
+      name: "PEA",
+      type: "PEA",
+      currency: "EUR",
+    },
+    {
+      brokerId: trBroker[0].id,
+      name: "CTO",
+      type: "CTO",
+      currency: "EUR",
     },
   ]);
 
