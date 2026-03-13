@@ -70,7 +70,7 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
           toast.error("Erreur lors de l'analyse du PDF");
           return;
         }
-        const parsed = await res.json();
+        const parsed: { accounts: TradeRepublicAccount[] } = await res.json();
         if (parsed.accounts.length === 0) {
           toast.error("Aucun compte reconnu dans le PDF");
           return;
