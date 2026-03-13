@@ -26,6 +26,9 @@ import type { Account } from "@/types";
 import type { ParsedPosition, ParsedTransaction, BrokerType } from "@/lib/csv-parsers/types";
 import { parseBoursobankCSV } from "@/lib/csv-parsers/boursobank";
 import { parseIBKRTransactions, computePositionsFromTransactions } from "@/lib/csv-parsers/ibkr-transactions";
+import { parseTradeRepublicPDF } from "@/lib/csv-parsers/trade-republic";
+import type { TradeRepublicAccount } from "@/lib/csv-parsers/trade-republic";
+import { extractText } from "unpdf";
 
 interface AccountWithBroker extends Account {
   brokerName: string;
@@ -41,6 +44,7 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
   const [accountId, setAccountId] = useState<string>("");
   const [parsedPositions, setParsedPositions] = useState<ParsedPosition[]>([]);
   const [parsedTransactions, setParsedTransactions] = useState<ParsedTransaction[]>([]);
+  const [trAccounts, setTrAccounts] = useState<TradeRepublicAccount[]>([]);
   const [loading, setLoading] = useState(false);
 
   const selectedAccount = accounts.find(
@@ -50,86 +54,170 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
   const brokerType: BrokerType | "" = selectedAccount
     ? selectedAccount.brokerName === "Boursobank"
       ? "boursobank"
-      : "ibkr"
+      : selectedAccount.brokerName === "Trade Republic"
+        ? "trade_republic"
+        : "ibkr"
     : "";
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !brokerType || !accountId) return;
 
-    const content = await file.text();
-
     try {
-      if (brokerType === "boursobank") {
-        const positions = parseBoursobankCSV(content);
-        if (positions.length === 0) {
-          toast.error("Aucune position trouvée dans le fichier");
+      if (brokerType === "trade_republic") {
+        const buffer = await file.arrayBuffer();
+        const result = await extractText(new Uint8Array(buffer));
+        const pages = Array.isArray(result.text) ? result.text : [result.text];
+        const parsed = parseTradeRepublicPDF(pages);
+        if (parsed.accounts.length === 0) {
+          toast.error("Aucun compte reconnu dans le PDF");
           return;
         }
-        setParsedPositions(positions);
+        const allPositions = parsed.accounts.flatMap((a) => a.positions);
+        if (allPositions.length === 0) {
+          toast.error("Aucune position trouvée dans le PDF");
+          return;
+        }
+        setTrAccounts(parsed.accounts);
+        setParsedPositions(allPositions);
         setParsedTransactions([]);
-      } else if (brokerType === "ibkr") {
-        const txns = parseIBKRTransactions(content);
-        if (txns.length === 0) {
-          toast.error("Aucune transaction trouvée dans le fichier");
-          return;
-        }
-        const positions = computePositionsFromTransactions(txns);
-        setParsedTransactions(txns);
-        setParsedPositions(positions);
       } else {
-        throw new Error("Unknown broker type");
+        const content = await file.text();
+        if (brokerType === "boursobank") {
+          const positions = parseBoursobankCSV(content);
+          if (positions.length === 0) {
+            toast.error("Aucune position trouvée dans le fichier");
+            return;
+          }
+          setParsedPositions(positions);
+          setParsedTransactions([]);
+          setTrAccounts([]);
+        } else if (brokerType === "ibkr") {
+          const txns = parseIBKRTransactions(content);
+          if (txns.length === 0) {
+            toast.error("Aucune transaction trouvée dans le fichier");
+            return;
+          }
+          const positions = computePositionsFromTransactions(txns);
+          setParsedTransactions(txns);
+          setParsedPositions(positions);
+          setTrAccounts([]);
+        } else {
+          throw new Error("Unknown broker type");
+        }
       }
 
       setStep(2);
     } catch (error) {
       console.error(error);
-      toast.error("Erreur lors de l'analyse du fichier CSV");
+      toast.error("Erreur lors de l'analyse du fichier");
     }
   };
 
   const handleImport = async () => {
-    if (!accountId || parsedPositions.length === 0) return;
+    if (parsedPositions.length === 0) return;
 
     setLoading(true);
 
-    const isTransactionImport = brokerType === "ibkr" && parsedTransactions.length > 0;
-
     try {
-      const url = isTransactionImport ? "/api/import-transactions" : "/api/import";
-      const payload = isTransactionImport
-        ? { accountId: parseInt(accountId), transactions: parsedTransactions }
-        : { accountId: parseInt(accountId), positions: parsedPositions };
+      if (brokerType === "trade_republic" && trAccounts.length > 0) {
+        const trDbAccounts = accounts.filter(
+          (a) => a.brokerName === "Trade Republic"
+        );
 
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+        let totalImported = 0;
+        const allErrors: string[] = [];
 
-      if (!response.ok) {
-        const error = await response.json();
-        if (error.details && Array.isArray(error.details)) {
-          console.error("Import errors:", error.details);
-          toast.error(error.error + ": " + error.details.join("; "));
-        } else {
-          toast.error(error.error || "Failed to import positions");
+        for (const trAccount of trAccounts) {
+          const dbAccount = trDbAccounts.find(
+            (a) => a.type === trAccount.accountType
+          );
+          if (!dbAccount) {
+            allErrors.push(
+              `Compte ${trAccount.accountType} Trade Republic non trouvé en base`
+            );
+            continue;
+          }
+
+          const response = await fetch("/api/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              accountId: dbAccount.id,
+              positions: trAccount.positions,
+            }),
+          });
+
+          if (!response.ok) {
+            const error = await response.json();
+            allErrors.push(
+              `${trAccount.accountType}: ${error.error || "Échec de l'import"}`
+            );
+            continue;
+          }
+
+          const data = await response.json();
+          totalImported += data.count || 0;
+          if (data.errors) allErrors.push(...data.errors);
         }
-        return;
-      }
 
-      const data = await response.json();
-      console.log("Import result:", data);
+        if (totalImported === 0 && allErrors.length > 0) {
+          toast.error("Échec de l'import: " + allErrors.join("; "));
+          return;
+        }
 
-      if (data.errors && data.errors.length > 0) {
-        console.warn("Import warnings:", data.errors);
-        toast.warning(data.message);
+        if (allErrors.length > 0) {
+          toast.warning(
+            `${totalImported} positions importées (${allErrors.length} erreurs)`
+          );
+        } else {
+          toast.success(`${totalImported} positions importées`);
+        }
+
+        router.push("/");
+        router.refresh();
       } else {
-        toast.success(data.message);
-      }
+        if (!accountId) return;
 
-      router.push("/");
-      router.refresh();
+        const isTransactionImport =
+          brokerType === "ibkr" && parsedTransactions.length > 0;
+
+        const url = isTransactionImport
+          ? "/api/import-transactions"
+          : "/api/import";
+        const payload = isTransactionImport
+          ? { accountId: parseInt(accountId), transactions: parsedTransactions }
+          : { accountId: parseInt(accountId), positions: parsedPositions };
+
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        if (!response.ok) {
+          const error = await response.json();
+          if (error.details && Array.isArray(error.details)) {
+            console.error("Import errors:", error.details);
+            toast.error(error.error + ": " + error.details.join("; "));
+          } else {
+            toast.error(error.error || "Failed to import positions");
+          }
+          return;
+        }
+
+        const data = await response.json();
+
+        if (data.errors && data.errors.length > 0) {
+          console.warn("Import warnings:", data.errors);
+          toast.warning(data.message);
+        } else {
+          toast.success(data.message);
+        }
+
+        router.push("/");
+        router.refresh();
+      }
     } catch (error) {
       console.error("Import error:", error);
       toast.error(
@@ -145,7 +233,7 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
       {step === 1 && (
         <Card>
           <CardHeader>
-            <CardTitle>Étape 1: Sélectionner le compte et le fichier CSV</CardTitle>
+            <CardTitle>Étape 1: Sélectionner le compte et le fichier</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
@@ -165,11 +253,13 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="file">Fichier CSV</Label>
+              <Label htmlFor="file">
+                {brokerType === "trade_republic" ? "Relevé PDF" : "Fichier CSV"}
+              </Label>
               <Input
                 id="file"
                 type="file"
-                accept=".csv"
+                accept={brokerType === "trade_republic" ? ".pdf" : ".csv"}
                 onChange={handleFileUpload}
                 disabled={!accountId}
               />
@@ -182,18 +272,30 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
               <p className="text-sm text-yellow-700 mt-1">
                 {brokerType === "ibkr"
                   ? "Les nouvelles transactions seront ajoutées (les doublons sont ignorés). Les positions seront recalculées."
-                  : "L'import remplacera toutes les positions existantes pour ce compte."}
+                  : brokerType === "trade_republic"
+                    ? "L'import remplacera toutes les positions existantes pour les comptes PEA et CTO Trade Republic."
+                    : "L'import remplacera toutes les positions existantes pour ce compte."}
               </p>
             </div>
 
             {brokerType && (
               <div className="p-4 bg-muted/50 border rounded-md space-y-2">
-                <p className="text-sm font-semibold">Comment obtenir le fichier CSV ?</p>
+                <p className="text-sm font-semibold">
+                  {brokerType === "trade_republic"
+                    ? "Comment obtenir le relevé PDF ?"
+                    : "Comment obtenir le fichier CSV ?"}
+                </p>
                 {brokerType === "boursobank" ? (
                   <ol className="text-sm text-muted-foreground list-decimal list-inside space-y-1">
                     <li>Se connecter sur <span className="font-medium">boursobank.com</span></li>
                     <li>Aller dans <span className="font-medium">Patrimoine &gt; {selectedAccount?.name === "PEA" ? "PEA" : "Compte-Titres"}</span></li>
                     <li>Cliquer sur <span className="font-medium">Exporter en CSV</span> (icône en haut à droite du tableau des positions)</li>
+                  </ol>
+                ) : brokerType === "trade_republic" ? (
+                  <ol className="text-sm text-muted-foreground list-decimal list-inside space-y-1">
+                    <li>Se connecter sur l'app <span className="font-medium">Trade Republic</span></li>
+                    <li>Aller dans <span className="font-medium">Profil &gt; Documents &gt; Relevé des titres</span></li>
+                    <li>Télécharger le <span className="font-medium">relevé PDF</span> le plus récent</li>
                   </ol>
                 ) : (
                   <ol className="text-sm text-muted-foreground list-decimal list-inside space-y-1">
@@ -219,38 +321,76 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
                 {parsedTransactions.length} transactions analysées — {parsedPositions.length} position{parsedPositions.length > 1 ? "s" : ""} calculée{parsedPositions.length > 1 ? "s" : ""}
               </p>
             )}
-            <div className="border rounded-lg">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Nom</TableHead>
-                    <TableHead>ISIN</TableHead>
-                    <TableHead>Ticker</TableHead>
-                    <TableHead className="text-right">Quantité</TableHead>
-                    <TableHead className="text-right">Px. Revient</TableHead>
-                    <TableHead>Devise</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {parsedPositions.map((pos, idx) => (
-                    <TableRow key={idx}>
-                      <TableCell>{pos.name}</TableCell>
-                      <TableCell className="font-mono text-sm">
-                        {pos.isin || "-"}
-                      </TableCell>
-                      <TableCell className="font-mono text-sm">
-                        {pos.ticker || "-"}
-                      </TableCell>
-                      <TableCell className="text-right">{pos.quantity}</TableCell>
-                      <TableCell className="text-right">
-                        {pos.avgCostPerUnit.toFixed(2)}
-                      </TableCell>
-                      <TableCell>{pos.currency}</TableCell>
+            {trAccounts.length > 0 ? (
+              trAccounts.map((trAccount) => (
+                <div key={trAccount.accountType} className="space-y-2">
+                  <h3 className="text-sm font-semibold">
+                    {trAccount.accountType} — {trAccount.positions.length} position{trAccount.positions.length > 1 ? "s" : ""}
+                  </h3>
+                  <div className="border rounded-lg">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Nom</TableHead>
+                          <TableHead>ISIN</TableHead>
+                          <TableHead className="text-right">Quantité</TableHead>
+                          <TableHead className="text-right">Cours</TableHead>
+                          <TableHead>Devise</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {trAccount.positions.map((pos, idx) => (
+                          <TableRow key={idx}>
+                            <TableCell>{pos.name}</TableCell>
+                            <TableCell className="font-mono text-sm">
+                              {pos.isin || "-"}
+                            </TableCell>
+                            <TableCell className="text-right">{pos.quantity}</TableCell>
+                            <TableCell className="text-right">
+                              {pos.avgCostPerUnit.toFixed(2)}
+                            </TableCell>
+                            <TableCell>{pos.currency}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="border rounded-lg">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Nom</TableHead>
+                      <TableHead>ISIN</TableHead>
+                      <TableHead>Ticker</TableHead>
+                      <TableHead className="text-right">Quantité</TableHead>
+                      <TableHead className="text-right">Px. Revient</TableHead>
+                      <TableHead>Devise</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
+                  </TableHeader>
+                  <TableBody>
+                    {parsedPositions.map((pos, idx) => (
+                      <TableRow key={idx}>
+                        <TableCell>{pos.name}</TableCell>
+                        <TableCell className="font-mono text-sm">
+                          {pos.isin || "-"}
+                        </TableCell>
+                        <TableCell className="font-mono text-sm">
+                          {pos.ticker || "-"}
+                        </TableCell>
+                        <TableCell className="text-right">{pos.quantity}</TableCell>
+                        <TableCell className="text-right">
+                          {pos.avgCostPerUnit.toFixed(2)}
+                        </TableCell>
+                        <TableCell>{pos.currency}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
 
             <div className="flex gap-2">
               <Button onClick={handleImport} disabled={loading}>
@@ -262,6 +402,7 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
                   setStep(1);
                   setParsedPositions([]);
                   setParsedTransactions([]);
+                  setTrAccounts([]);
                 }}
               >
                 Annuler
