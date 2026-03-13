@@ -20,4 +20,4 @@ export interface ParsedTransaction {
   netAmount: number;
 }
 
-export type BrokerType = "boursobank" | "ibkr";
+export type BrokerType = "boursobank" | "ibkr" | "trade_republic";
