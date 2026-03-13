@@ -26,9 +26,7 @@ import type { Account } from "@/types";
 import type { ParsedPosition, ParsedTransaction, BrokerType } from "@/lib/csv-parsers/types";
 import { parseBoursobankCSV } from "@/lib/csv-parsers/boursobank";
 import { parseIBKRTransactions, computePositionsFromTransactions } from "@/lib/csv-parsers/ibkr-transactions";
-import { parseTradeRepublicPDF } from "@/lib/csv-parsers/trade-republic";
 import type { TradeRepublicAccount } from "@/lib/csv-parsers/trade-republic";
-import { extractText } from "unpdf";
 
 interface AccountWithBroker extends Account {
   brokerName: string;
@@ -65,10 +63,14 @@ export function CSVUpload({ accounts }: CSVUploadProps) {
 
     try {
       if (brokerType === "trade_republic") {
-        const buffer = await file.arrayBuffer();
-        const result = await extractText(new Uint8Array(buffer));
-        const pages = Array.isArray(result.text) ? result.text : [result.text];
-        const parsed = parseTradeRepublicPDF(pages);
+        const formData = new FormData();
+        formData.append("file", file);
+        const res = await fetch("/api/parse-pdf", { method: "POST", body: formData });
+        if (!res.ok) {
+          toast.error("Erreur lors de l'analyse du PDF");
+          return;
+        }
+        const parsed = await res.json();
         if (parsed.accounts.length === 0) {
           toast.error("Aucun compte reconnu dans le PDF");
           return;
