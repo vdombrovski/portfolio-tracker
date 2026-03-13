@@ -24,27 +24,38 @@ function parsePositionsFromPage(pageText: string): ParsedPosition[] {
   const positions: ParsedPosition[] = [];
 
   for (let i = 0; i < lines.length; i++) {
-    // Position rows match: "296,00 titre(s) BNPP.E.FR-S&P 500 UCITS ETF 29,26 8660,96"
+    // Position rows: "27,093968 titre(s) Am.ETF-A.Core MSCI World U.ETF"
+    // Price and total are on separate lines further down
     const titleMatch = lines[i].match(
-      /^([\d\s,.]+)\s+titre\(s\)\s+(.+?)\s+([\d\s,.]+)\s+([\d\s,.]+)$/
+      /^([\d\s,.]+)\s+titre\(s\)\s+(.+)$/
     );
     if (!titleMatch) continue;
 
     const quantity = parseFrenchNumber(titleMatch[1]);
     const name = titleMatch[2].trim();
-    const unitPrice = parseFrenchNumber(titleMatch[3]);
 
-    if (isNaN(quantity) || isNaN(unitPrice)) continue;
+    if (isNaN(quantity)) continue;
 
-    // Look ahead for ISIN in subsequent lines
+    // Look ahead for ISIN and price in subsequent lines
     let isin: string | undefined;
-    for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+    let unitPrice: number | undefined;
+    for (let j = i + 1; j < Math.min(i + 10, lines.length); j++) {
       const isinMatch = lines[j].match(/ISIN\s*:\s*([A-Z0-9]+)/);
       if (isinMatch) {
         isin = isinMatch[1];
-        break;
+      }
+      // Price line is a standalone number (e.g. "140,17") followed by a date line
+      if (
+        unitPrice === undefined &&
+        /^\d[\d\s,.]*$/.test(lines[j].trim()) &&
+        j + 1 < lines.length &&
+        /^\d{2}\/\d{2}\/\d{4}$/.test(lines[j + 1].trim())
+      ) {
+        unitPrice = parseFrenchNumber(lines[j].trim());
       }
     }
+
+    if (unitPrice === undefined || isNaN(unitPrice)) continue;
 
     positions.push({
       isin,
