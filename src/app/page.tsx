@@ -1,3 +1,5 @@
+export const dynamic = "force-dynamic";
+
 import { BriefcaseBusiness } from "lucide-react";
 import { getPortfolioPositions, getAccountSummaries } from "@/lib/portfolio";
 import { PortfolioSummary } from "@/components/portfolio-summary";

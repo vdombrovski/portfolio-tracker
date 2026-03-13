@@ -25,6 +25,7 @@ describe("parseIBKRTransactions", () => {
       description: "iShares MSCI World",
       transactionType: "buy",
       symbol: "IWDA",
+      isin: null,
       quantity: 10,
       price: 85.5,
       priceCurrency: "EUR",

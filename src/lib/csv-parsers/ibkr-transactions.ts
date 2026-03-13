@@ -88,6 +88,7 @@ export function parseIBKRTransactions(csvContent: string): ParsedTransaction[] {
       description,
       transactionType,
       symbol,
+      isin: null,
       quantity,
       price,
       priceCurrency,

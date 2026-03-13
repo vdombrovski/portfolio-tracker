@@ -40,9 +40,11 @@ function parsePositionsFromPage(pageText: string): ParsedPosition[] {
     let isin: string | undefined;
     let unitPrice: number | undefined;
     for (let j = i + 1; j < Math.min(i + 10, lines.length); j++) {
-      const isinMatch = lines[j].match(/ISIN\s*:\s*([A-Z0-9]+)/);
-      if (isinMatch) {
-        isin = isinMatch[1];
+      if (!isin) {
+        const isinMatch = lines[j].match(/ISIN\s*:\s*([A-Z0-9]+)/);
+        if (isinMatch) {
+          isin = isinMatch[1];
+        }
       }
       // Price line is a standalone number (e.g. "140,17") followed by a date line
       if (

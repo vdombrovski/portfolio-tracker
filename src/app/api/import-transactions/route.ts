@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { instruments, positions, transactions, prices } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
-import { lookupInstrument, searchBySymbolAndName, fetchPrices } from "@/lib/yahoo-finance";
+import { lookupInstrument, searchByISIN, searchBySymbolAndName, fetchPrices, fetchHistoricalPrice } from "@/lib/yahoo-finance";
 import { refreshExchangeRates } from "@/lib/currencies";
 import { recordSnapshots } from "@/lib/snapshots";
 import { computeWeightedPositions } from "@/lib/positions";
@@ -44,22 +44,47 @@ export async function POST(request: NextRequest) {
         symbol: parsed.symbol,
         quantity: parsed.quantity,
         netAmount: parsed.netAmount,
+        description: parsed.description,
       });
 
       if (existingKeys.has(key)) continue;
 
       let instrumentId: number | null = null;
+      let resolvedSymbol = parsed.symbol;
 
-      if (
-        (parsed.transactionType === "buy" || parsed.transactionType === "sell") &&
-        parsed.symbol
-      ) {
+      const isTrade = parsed.transactionType === "buy" || parsed.transactionType === "sell";
+
+      if (isTrade && parsed.symbol) {
         instrumentId = await resolveInstrumentId(parsed.symbol, parsed.description, parsed.priceCurrency, errors);
         if (instrumentId === null) continue;
+      } else if (isTrade && parsed.isin) {
+        const result = await resolveInstrumentByISIN(parsed.isin, parsed.description, errors);
+        if (result === null) continue;
+        instrumentId = result.instrumentId;
+        resolvedSymbol = result.ticker;
+      }
+
+      // Derive quantity/price from historical data when missing (Trade Republic CSV)
+      let quantity = parsed.quantity;
+      let price = parsed.price;
+
+      if (isTrade && instrumentId !== null && quantity === null && price === null && parsed.netAmount) {
+        const instrument = await db.query.instruments.findFirst({
+          where: eq(instruments.id, instrumentId),
+        });
+        if (instrument) {
+          const historicalPrice = await fetchHistoricalPrice(instrument.ticker, parsed.date);
+          if (historicalPrice && historicalPrice > 0) {
+            price = historicalPrice;
+            quantity = parsed.netAmount / historicalPrice;
+          } else {
+            errors.push(`Could not fetch historical price for ${instrument.ticker} on ${parsed.date}`);
+            continue;
+          }
+        }
       }
 
       // Normalize GBp (pence) prices to GBP (pounds)
-      let price = parsed.price;
       if (price !== null && (parsed.priceCurrency === "GBp" || parsed.priceCurrency === "GBX")) {
         price = price / 100;
       }
@@ -69,9 +94,9 @@ export async function POST(request: NextRequest) {
         instrumentId,
         date: parsed.date,
         transactionType: parsed.transactionType,
-        symbol: parsed.symbol,
+        symbol: resolvedSymbol,
         description: parsed.description,
-        quantity: parsed.quantity,
+        quantity,
         price,
         priceCurrency: parsed.priceCurrency === "GBp" || parsed.priceCurrency === "GBX" ? "GBP" : parsed.priceCurrency,
         grossAmount: parsed.grossAmount,
@@ -158,8 +183,11 @@ function dedupKey(t: {
   symbol: string | null;
   quantity: number | null;
   netAmount: number;
+  description?: string;
 }): string {
-  return `${t.date}|${t.transactionType}|${t.symbol ?? ""}|${t.quantity ?? ""}|${t.netAmount}`;
+  // For ISIN-based imports (symbol is null), use description for dedup
+  const identifier = t.symbol ?? t.description ?? "";
+  return `${t.date}|${t.transactionType}|${identifier}|${t.quantity ?? ""}|${t.netAmount}`;
 }
 
 async function resolveInstrumentId(
@@ -218,6 +246,77 @@ async function resolveInstrumentId(
   console.error(errorMsg);
   errors.push(errorMsg);
   return null;
+}
+
+async function resolveInstrumentByISIN(
+  isin: string,
+  description: string,
+  errors: string[]
+): Promise<{ instrumentId: number; ticker: string } | null> {
+  // Check if we already have an instrument with this ISIN
+  let instrument = await db.query.instruments.findFirst({
+    where: eq(instruments.isin, isin),
+  });
+
+  if (instrument) return { instrumentId: instrument.id, ticker: instrument.ticker };
+
+  // Resolve ISIN to ticker via OpenFIGI / Yahoo Finance
+  const ticker = await searchByISIN(isin);
+  if (!ticker) {
+    const errorMsg = `Could not resolve ISIN ${isin} ("${description}")`;
+    console.error(errorMsg);
+    errors.push(errorMsg);
+    return null;
+  }
+
+  // Check if resolved ticker already exists
+  instrument = await db.query.instruments.findFirst({
+    where: eq(instruments.ticker, ticker),
+  });
+
+  if (instrument) {
+    // Update ISIN if missing
+    if (!instrument.isin) {
+      await db.update(instruments).set({ isin }).where(eq(instruments.id, instrument.id));
+    }
+    return { instrumentId: instrument.id, ticker: instrument.ticker };
+  }
+
+  // Create new instrument
+  const yahooInstrument = await lookupInstrument(ticker);
+  if (!yahooInstrument) {
+    const errorMsg = `Could not lookup instrument for ticker ${ticker} (ISIN: ${isin})`;
+    console.error(errorMsg);
+    errors.push(errorMsg);
+    return null;
+  }
+
+  // Final check against resolved ticker
+  instrument = await db.query.instruments.findFirst({
+    where: eq(instruments.ticker, yahooInstrument.ticker),
+  });
+
+  if (instrument) {
+    if (!instrument.isin) {
+      await db.update(instruments).set({ isin }).where(eq(instruments.id, instrument.id));
+    }
+    return { instrumentId: instrument.id, ticker: instrument.ticker };
+  }
+
+  const [newInstrument] = await db
+    .insert(instruments)
+    .values({
+      isin,
+      ticker: yahooInstrument.ticker,
+      name: yahooInstrument.name,
+      type: yahooInstrument.type,
+      currency: yahooInstrument.currency,
+      exchange: yahooInstrument.exchange || null,
+    })
+    .returning();
+
+  console.log(`Created instrument: ${newInstrument.ticker} - ${newInstrument.name} (ISIN: ${isin})`);
+  return { instrumentId: newInstrument.id, ticker: newInstrument.ticker };
 }
 
 async function recomputePositions(accountId: number): Promise<number> {

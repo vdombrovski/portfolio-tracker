@@ -43,3 +43,6 @@ node_modules
 .vscode/
 .playwright-mcp/
 playwright-screenshot-*
+
+# trade republic scraper
+trade_republic_scraper/

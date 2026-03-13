@@ -290,6 +290,52 @@ export async function fetchPrices(
   return priceMap;
 }
 
+export async function fetchHistoricalPrice(
+  ticker: string,
+  date: string
+): Promise<number | null> {
+  try {
+    const targetDate = new Date(date);
+    // Look back a few days to account for weekends/holidays
+    const period1 = new Date(targetDate);
+    period1.setDate(period1.getDate() - 7);
+    const period2 = new Date(targetDate);
+    period2.setDate(period2.getDate() + 1);
+
+    const results = await yahooFinance.historical(ticker, {
+      period1,
+      period2,
+      interval: "1d",
+    });
+
+    if (!results || results.length === 0) return null;
+
+    // Find the closest date on or before the target
+    let best = results[0];
+    for (const entry of results) {
+      const entryDate = new Date(entry.date);
+      if (entryDate <= targetDate) {
+        best = entry;
+      }
+    }
+
+    let price = best.close;
+    if (price === undefined || price === null) return null;
+
+    // Normalize GBp to GBP
+    const info = await yahooFinance.quoteSummary(ticker, { modules: ["price"] } as { modules: Array<"price"> });
+    const currency = info?.price?.currency;
+    if (currency === "GBp" || currency === "GBX") {
+      price = price / 100;
+    }
+
+    return price;
+  } catch (error) {
+    console.error(`Failed to fetch historical price for ${ticker} on ${date}:`, error);
+    return null;
+  }
+}
+
 function determineInstrumentType(
   quoteType?: string
 ): "stock" | "etf" | "bond" | "fund" {

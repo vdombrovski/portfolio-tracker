@@ -1,3 +1,5 @@
+export const dynamic = "force-dynamic";
+
 import { db } from "@/db";
 import { accounts, brokers } from "@/db/schema";
 import { CSVUpload } from "@/components/csv-upload";

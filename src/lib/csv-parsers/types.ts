@@ -12,6 +12,7 @@ export interface ParsedTransaction {
   description: string;
   transactionType: string;
   symbol: string | null;
+  isin: string | null;
   quantity: number | null;
   price: number | null;
   priceCurrency: string | null;
